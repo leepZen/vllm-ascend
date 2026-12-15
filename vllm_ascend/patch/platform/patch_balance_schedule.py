@@ -195,6 +195,8 @@ class BalanceScheduler(Scheduler):
 
         # For logging.
         scheduled_timestamp = time.monotonic()
+        latency = getattr(self, "prefill_latency", None)
+        async_load_ids: list[str] = []
 
         self.kv_cache_manager.new_step_starts()
 
@@ -407,6 +409,8 @@ class BalanceScheduler(Scheduler):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                if latency is not None:
+                    latency.check(request_id)
 
                 # try to promote blocked statuses while traversing skipped queue.
                 if self._is_blocked_waiting_status(request.status) and not self._try_promote_blocked_waiting_request(
@@ -442,6 +446,8 @@ class BalanceScheduler(Scheduler):
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
+                    record_lookup = latency is not None and request_id in latency.queued
+                    lookup_start = time.monotonic_ns() if record_lookup else 0
                     # Get locally-cached tokens.
                     if (
                         self.connector is not None
@@ -479,12 +485,33 @@ class BalanceScheduler(Scheduler):
                             num_new_local_computed_tokens,
                             request.shared_prefix_boundary,
                         ) = self.kv_cache_manager.get_computed_blocks(request)
+                    if latency is not None and record_lookup:
+                        latency.record_cache_lookup(
+                            request_id,
+                            lookup_start,
+                            time.monotonic_ns(),
+                            source="local",
+                        )
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        lookup_start = time.monotonic_ns() if record_lookup else 0
                         ext_tokens, load_kv_async = self.connector.get_num_new_matched_tokens(
                             request, num_new_local_computed_tokens
                         )
+                        if latency is not None and record_lookup:
+                            latency.record_cache_lookup(
+                                request_id,
+                                lookup_start,
+                                time.monotonic_ns(),
+                                source="external",
+                                matched_tokens=ext_tokens,
+                                mooncake_read_timings_ns=(
+                                    self.connector.take_mooncake_read_timings_ns(request_id)
+                                    if ext_tokens is not None
+                                    else ()
+                                ),
+                            )
 
                         if ext_tokens is None:
                             # The request cannot be scheduled because
@@ -634,6 +661,15 @@ class BalanceScheduler(Scheduler):
                         self.encoder_cache_manager.free(request)
                     break
 
+                if latency is not None and request.num_computed_tokens == 0:
+                    stage_cache_hits = getattr(self, "_stage_prefill_cache_hits", None)
+                    if stage_cache_hits is not None:
+                        stage_cache_hits(
+                            request,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
@@ -655,6 +691,9 @@ class BalanceScheduler(Scheduler):
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
+                    if latency is not None and request_id in latency.queued:
+                        latency.load_started[request_id] = time.monotonic_ns()
+                        async_load_ids.append(request_id)
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
                     step_skipped_waiting.prepend_request(request)
                     # Set num_computed_tokens even though KVs are not yet loaded.
@@ -688,6 +727,8 @@ class BalanceScheduler(Scheduler):
                     scheduled_loras.add(request.lora_request.lora_int_id)
                 req_to_new_blocks[request_id] = self.kv_cache_manager.get_blocks(request_id)
                 num_scheduled_tokens[request_id] = num_new_tokens
+                if latency is not None:
+                    latency.schedule(request_id)
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -829,6 +870,18 @@ class BalanceScheduler(Scheduler):
             ec_meta: ECConnectorMetadata = self.ec_connector.build_connector_meta(scheduler_output)
             scheduler_output.ec_connector_metadata = ec_meta
         scheduler_output.kv_connector_block_state = None
+
+        if latency is not None:
+            prefill_ids = (
+                req_id
+                for req_id in num_scheduled_tokens
+                if req_id in latency.queued
+                and self.requests[req_id].num_computed_tokens < self.requests[req_id].num_prompt_tokens
+            )
+            scheduler_output.prefill_latency_request_ids = (
+                *async_load_ids,
+                *prefill_ids,
+            )
 
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
